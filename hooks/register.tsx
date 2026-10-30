@@ -1,9 +1,12 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { AgentRow, Clocks, DoneSince, ProgressItem, Snapshot } from '../types'
+import type { Activity, AgentRow, Clocks, DoneSince, ProgressItem, Snapshot } from '../types'
+import { activityText, parseActivity, slugOf, subjectOf } from './activity'
+import { Nudger, promptNote, teachText } from './nudges'
+import type { FileRead } from './nudges'
 
-// Any task can show here: drop a JSON file in ~/.claude/progress/ (format in README.md beside this mod).
+// Any task can show here: drop a JSON file in ~/.cache/progress-band/<session id>/ (format in README.md beside this mod).
 const snapshot = atom({ plugin: 'progress-band', key: 'snapshot' } as const, null)
 const isHidden = atom({ plugin: 'progress-band', key: 'isHidden' } as const, false)
 
@@ -25,14 +28,15 @@ async function countLines($: EngineInterface, path: string): Promise<number> {
 }
 
 /**
- * Where progress files live: `progress/` in Claude Code's configuration folder, which is CLAUDE_CONFIG_DIR
- * when set, else `.claude` in the home folder (HOME on macOS and Linux, USERPROFILE on Windows).
+ * Where progress files live: `.cache/progress-band` in the home folder (HOME on macOS and Linux, USERPROFILE
+ * on Windows), or PROGRESS_BAND_DIR when set. Not under ~/.claude: Claude Code refuses writes there as "a
+ * sensitive file" outside auto mode, and no allow rule lifts it (MISTAKES.md).
  */
 async function progressDir($: EngineInterface): Promise<string> {
-  const config = await $.env.get('CLAUDE_CONFIG_DIR')
-  if (config !== undefined && config !== '') return `${config.replace(/[\\/]+$/, '')}/progress`
+  const own = await $.env.get('PROGRESS_BAND_DIR')
+  if (own !== undefined && own !== '') return own.replace(/[\\/]+$/, '')
   const home = (await $.env.get('HOME')) || (await $.env.get('USERPROFILE')) || ''
-  return `${home}/.claude/progress`
+  return `${home}/.cache/progress-band`
 }
 
 // Each lead session reads and writes only its own subfolder, keyed by the id it started with, so two sessions
@@ -44,18 +48,24 @@ async function sessionProgressDir($: EngineInterface): Promise<string> {
   return id ? `${base}/${id}` : base
 }
 
-async function readItems($: EngineInterface, dir: string, errors: string[]): Promise<ProgressItem[]> {
+// `byFile`, when given, gets each file's rows and a signature that changes with its text or a counted total.
+async function readItems($: EngineInterface, dir: string, errors: string[], byFile?: Map<string, FileRead>): Promise<ProgressItem[]> {
   const entries = await $.fs.list(dir).catch(() => [])
+  // Only files: a pane teammate's activity is in the .activity/ folder beside them.
   const files = entries.filter(f => f.kind === 'file' && f.name.endsWith('.json')).map(f => f.name).sort()
   const items: ProgressItem[] = []
   for (const name of files) {
     let parsed: FileShape
+    let text = ''
     try {
-      parsed = JSON.parse(await $.fs.read(`${dir}/${name}`)) as FileShape
+      text = await $.fs.read(`${dir}/${name}`)
+      parsed = JSON.parse(text) as FileShape
     } catch {
       errors.push(`${name}: not valid JSON`)
+      byFile?.set(name, { sig: text, items: [] })
       continue
     }
+    const first = items.length
     const group = str(parsed.title) ?? name.replace(/\.json$/, '')
     const list = Array.isArray(parsed.items) ? (parsed.items as FileItem[]) : []
     for (const it of list) {
@@ -81,6 +91,8 @@ async function readItems($: EngineInterface, dir: string, errors: string[]): Pro
       }
       items.push(item)
     }
+    const mine = items.slice(first)
+    byFile?.set(name, { sig: `${text}|${mine.map(i => i.done ?? '').join(',')}`, items: mine })
   }
   return items
 }
@@ -243,36 +255,132 @@ const LEAD_ID = 'lead'
 const LEAD_SHOW_MS = 30000
 let leadTurn: { since: number; task: string } | undefined
 
+// Each loop's last tool call, keyed by its agentId (LEAD_ID for the main loop), with the ids of its calls still
+// running. Filled by `tool.call`, which sees every loop in this process, so it needs nothing from the model.
+const activity = new Map<string, Activity & { running: Set<string> }>()
+// While a row is running the band redraws once a second so "8s ago" counts; it stops when none is (no idle cost).
+const TICK_MS = 1000
+let stopTicker: (() => void) | undefined
+
+function noteCallStart(loop: string, id: string, tool: string, subject: string, now: number) {
+  const prev = activity.get(loop)
+  const running = prev?.running ?? new Set<string>()
+  running.add(id)
+  activity.set(loop, { tool, subject, at: now, inFlight: true, calls: (prev?.calls ?? 0) + 1, running })
+}
+
+function noteCallEnd(loop: string, id: string, now: number) {
+  const a = activity.get(loop)
+  if (a === undefined || !a.running.delete(id)) return
+  // A parallel call still running keeps the row "in flight"; the last one to end stamps when it ended.
+  if (a.running.size === 0) activity.set(loop, { ...a, inFlight: false, at: now })
+}
+
+const activityOf = (id: string): Activity | undefined => {
+  const a = activity.get(id)
+  return a && { tool: a.tool, subject: a.subject, at: a.at, inFlight: a.inFlight, calls: a.calls }
+}
+
+/** The clock as the band shows it: to the second while a row runs, else to the minute. */
+const shownNow = (now: number, live: boolean) => (live ? Math.floor(now / 1000) * 1000 : Math.floor(now / 60000) * 60000)
+
+// Seconds only show on a running row whose call started or ended under a minute ago; past that it reads in minutes.
+const needsSeconds = (agents: AgentRow[], now: number) =>
+  agents.some(a => a.status === 'running' && a.activity !== undefined && now - a.activity.at < 60000)
+
+async function tickActivity($: EngineInterface) {
+  const now = await $.clock.now()
+  const snap = await read($, snapshot)
+  if (snap === null || !snap.live || (await read($, isHidden))) {
+    stopTicker?.()
+    stopTicker = undefined
+    return
+  }
+  // Once no row needs seconds the clock drops to minutes and the ticker stops; the next poll restarts it.
+  await update($, snapshot, prev => {
+    if (prev === null) return prev
+    const agents = prev.agents.map(a => ({ ...a, activity: activityOf(a.id) ?? a.activity }))
+    const live = needsSeconds(agents, now)
+    const next = { ...prev, agents, now: shownNow(now, live), live }
+    return JSON.stringify(prev) === JSON.stringify(next) ? prev : next
+  })
+}
+
+function syncTicker($: EngineInterface, live: boolean) {
+  if (!live || stopTicker !== undefined) return
+  const timer = $.clock.every(TICK_MS, () => {
+    void tickActivity($)
+  })
+  stopTicker = () => timer.cancel()
+}
+
 /** What the lead is working on: the prompt's first line, without pasted-image tags. */
 function summarize(text: string): string {
   const line = text.replace(/\[Image #\d+\]/g, '').trim().split('\n')[0]!.replace(/\s+/g, ' ').trim()
   return line.length > 72 ? line.slice(0, 71) + '…' : line
 }
 
+// With activity on the row the task is cut short, so the live part, last, still fits a narrow pane.
+const TASK_WITH_ACTIVITY = 28
+
+/** An agent row's text after its name: `running · 3m · task · 41 calls · Bash: npm test · 8s ago`. */
+function rowStatus(a: AgentRow, snap: Snapshot): string {
+  const mins = Math.max(0, Math.round((snap.now - a.since) / 60000))
+  const task =
+    a.activity !== undefined && a.description.length > TASK_WITH_ACTIVITY
+      ? a.description.slice(0, TASK_WITH_ACTIVITY - 1) + '…'
+      : a.description
+  const parts = [a.status, `${mins}m`]
+  if (task !== '') parts.push(task)
+  if (a.activity !== undefined) parts.push(activityText(a.activity, snap.now, snap.live))
+  return parts.join(' · ')
+}
+
 async function refresh($: EngineInterface) {
   const errors: string[] = []
   const now = await $.clock.now()
   await loadClocks($)
-  const allItems = await readItems($, sessionDir, errors)
+  const byFile = new Map<string, FileRead>()
+  const allItems = await readItems($, sessionDir, errors, byFile)
+  nudger.observe(byFile, now)
+  lastScan = now
   const items = allItems.filter(it => !isFinishedLongAgo(it, now))
   const agents: AgentRow[] = (await $.agent.list().catch(() => []))
     .filter(a => !HIDDEN_STATUS.has(a.status))
     .map(a => {
       if (!firstSeen.has(a.id)) firstSeen.set(a.id, now)
-      return {
+      const row: AgentRow = {
         id: a.id,
         name: a.name ?? a.type,
         description: a.description,
         status: a.status,
         since: firstSeen.get(a.id) ?? now,
       }
+      const act = activityOf(a.id)
+      if (act !== undefined) row.activity = act
+      return row
     })
   if (leadTurn !== undefined && (now - leadTurn.since >= LEAD_SHOW_MS || items.length > 0 || agents.length > 0)) {
-    agents.unshift({ id: LEAD_ID, name: 'lead', description: leadTurn.task, status: 'running', since: leadTurn.since })
+    const lead: AgentRow = { id: LEAD_ID, name: 'lead', description: leadTurn.task, status: 'running', since: leadTurn.since }
+    const act = activityOf(LEAD_ID)
+    if (act !== undefined) lead.activity = act
+    agents.unshift(lead)
+  }
+  // A pane teammate's calls are in another process: its row takes the activity that process wrote.
+  const unseen = agents.filter(a => a.id !== LEAD_ID && a.activity === undefined)
+  const paneActivity = await readTeamActivity($, new Set(unseen.map(a => slugOf(a.name))))
+  for (const a of unseen) {
+    const act = paneActivity.get(slugOf(a.name))
+    // There is no delete: a file older than the row is an earlier agent's under the same name, and a call can
+    // only be in flight on a running row (a teammate killed mid-call never wrote that it ended). A row's `since`
+    // is when a poll first saw it, up to one poll after the teammate's first write: that much earlier still counts.
+    if (act !== undefined && act.at >= a.since - POLL_MS) a.activity = { ...act, inFlight: act.inFlight && a.status === 'running' }
   }
   // An agent gone from the list is forgotten, so one restarted under the same name counts from its new start.
   const present = new Set(agents.map(a => a.id))
   for (const id of [...firstSeen.keys()]) if (!present.has(id)) firstSeen.delete(id)
+  // Its activity too; the lead's lasts while its turn does, whether or not its row is shown yet.
+  for (const id of [...activity.keys()]) if (!present.has(id) && !(id === LEAD_ID && leadTurn !== undefined)) activity.delete(id)
   await saveClocks($, new Set(allItems.map(rowKey)))
   const key = JSON.stringify({ items, agents: agents.map(a => [a.id, a.status, a.description]), errors })
   if (key !== lastKey) {
@@ -294,60 +402,160 @@ async function refresh($: EngineInterface) {
     a.moved = movedAgents.has(a.id)
   }
   hasPolled = true
-  // Minute resolution: elapsed times tick once a minute, everything else redraws only on change.
-  const next: Snapshot = { items, agents, errors, now: Math.floor(now / 60000) * 60000 }
+  // Minute resolution while nothing runs: elapsed times tick once a minute, everything else redraws only on change.
+  const live = needsSeconds(agents, now)
+  const next: Snapshot = { items, agents, errors, now: shownNow(now, live), live }
   await update($, snapshot, prev => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
+  syncTicker($, live && !(await read($, isHidden)))
 }
 
 // A session launched from inside another Claude session (a teammate's pane) inherits CLAUDECODE; the lead's
 // own process does not have it. Only the lead shows the band.
 let isTeammate = false
 
-// The band only has bars if Claude writes progress files, so the plugin tells the lead how: one section at the
-// end of the system prompt, naming the session's own folder. The text depends only on that folder, so it never
-// spends the prompt cache. A teammate cannot learn its lead's folder, so it is told to leave the files to the lead.
-let promptDir = '~/.claude/progress'
-const teammateNote = `# Progress band
+// The main loop's nudges (MISTAKES.md: the system prompt is closed to a user plugin, so they ride tool results).
+// In a teammate's process its own loop is the main loop, nudged against its lead's folder once it learned it.
+const nudger = new Nudger()
+let lastScan = 0
+// Who last wrote each progress file, by loop, seen in Write/Edit/Bash calls; and the files handed to agents at
+// spawn. The lead is only told about its own files, never an agent's.
+const writers = new Map<string, string>()
+const handedOut = new Set<string>()
+// The last note beside a typed prompt: an unchanged one is not repeated (it is still in the conversation).
+let lastPromptNote = ''
+// A person's prompt: typed at the terminal, or an SDK host's own (`claude -p`, measured to reach the model too).
+// Not notifications, peers or scheduled prompts.
+const PROMPT_NOTE_ORIGINS = new Set(['composer', 'sdk'])
 
-The user's progress band belongs to your lead: it already shows your status as an agent row. Do not write progress files; report progress to your lead, who records the team's steps.`
-const instructions = (dir: string) => `# Progress band
+// A teammate's lead folder and its file there, from the marker lines its first prompt carries (agent.spawn).
+const teammateFolder = atom({ plugin: 'progress-band', key: 'teammateFolder' } as const, null)
+const FOLDER_MARK = 'progress-band folder: '
+const FILE_MARK = 'progress-band file: '
+let team: { dir: string; slug: string } | null = null
 
-The user has the progress-band plugin: a live band above their prompt that draws a bar per row of every JSON file in ${dir}/, plus each agent's status. That folder is this session's own (create it if missing); other sessions' bands never show it, and this band shows nothing written anywhere else. It only shows work you record, so record it.
+/** The folder this process's nudges are about: the lead's own, or the one a teammate was handed ('' unknown). */
+const nudgeDir = () => (isTeammate ? (team?.dir ?? '') : sessionDir)
 
-When you start work that has several steps and will take more than a few minutes (a multi-step plan, a batch job, a team of agents), write ${dir}/<project-or-job>.json. This holds just as much when you do the work yourself with no agents: the band shows your own steps the same way, and it already shows you as "lead" while you work. The format:
+/** Whether a file in the nudge folder is this main loop's to keep: one it was seen writing (or a teammate's own). */
+function isOwn(name: string): boolean {
+  if (isTeammate) return team !== null && (name === `${team.slug}.json` || writers.get(name) === LEAD_ID)
+  // A file nobody was seen writing may be a pane teammate's under a name of its own: it is not nagged about.
+  return !handedOut.has(name) && writers.get(name) === LEAD_ID
+}
 
-{ "title": "<project>", "items": [
-  { "label": "Pages written", "done": 3, "total": 12 },
-  { "label": "Species", "total": 200, "countLines": "/abs/path/species.jsonl" },
-  { "label": "Review", "note": "reviewer: reading chunk 2" }
-] }
+/** Whether a file counts as "a progress file" for the lead's no-file line: any, for the lead; its own, for a teammate. */
+const countsAsRecorded = (name: string) => !isTeammate || isOwn(name)
 
-- \`done\` + \`total\`: update \`done\` as each step finishes.
-- \`countLines\`: an absolute path (or a list of them) whose non-empty lines are counted for you; prefer it when the work produces one line per item, so the bar is measured rather than typed.
-- \`note\` alone: a status line with no bar, for work with no honest percentage.
-- Count the whole pipeline, not just the building: include review, tests and install as steps, and use a note to name the current stage, so a bar never sits at "done" while work goes on.
-- Rows are your own work only. Never add a bar for something the user has to do (their test, a push, an approval); when you are waiting on them, say so in the note.
-- Delete the row or the file when the job is finished. Skip it for quick, single-step tasks.
-- Labels are short (about 16 characters show). Keep one file per project and update it in place.`
+/** Notes which progress files a call writes, so each file is credited to the loop that keeps it. */
+function noteWrites(loop: string, args: Readonly<Record<string, unknown>>) {
+  const dir = nudgeDir()
+  if (dir === '') return
+  const path = typeof args.file_path === 'string' ? args.file_path : ''
+  if (path.startsWith(`${dir}/`) && !path.slice(dir.length + 1).includes('/')) writers.set(path.slice(dir.length + 1), loop)
+  if (typeof args.command !== 'string' || !args.command.includes(dir)) return
+  const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  for (const m of args.command.matchAll(new RegExp(`${escaped}/([\\w.-]+\\.json)`, 'g'))) writers.set(m[1]!, loop)
+}
+
+/** Reads the nudge folder now, so a note is never about a file the model just changed. */
+async function scanFolder($: EngineInterface, now: number) {
+  const byFile = new Map<string, FileRead>()
+  await readItems($, nudgeDir(), [], byFile)
+  nudger.observe(byFile, now)
+  lastScan = now
+}
+
+/** The teaching for this process: the lead's own folder, or a teammate's folder and file ('' when unknown). */
+function teaching(): string {
+  if (!isTeammate) return sessionDir === '' ? '' : teachText(sessionDir)
+  return team === null ? '' : teachText(team.dir, `${team.slug}.json`)
+}
+
+/** What to attach to a main-loop call's result: facts about its own bars. */
+async function mainLoopNotes($: EngineInterface): Promise<string[]> {
+  const dir = nudgeDir()
+  if (dir === '') return []
+  const now = await $.clock.now()
+  // A teammate's first prompt may not pass through prompt.submit (not measured for pane teammates): if it was
+  // not taught there, it is taught on its first call, still before most of its work.
+  const out = isTeammate && nudger.takeTeach() ? [teaching()] : []
+  // The lead's poll keeps the folder current; a teammate has none, so it reads at most once a poll interval.
+  // Either reads again before a note about the folder, which must not be about a file just written.
+  if ((isTeammate && now - lastScan >= POLL_MS) || nudger.wantsFolder(now, isOwn)) await scanFolder($, now)
+  return [...out, ...nudger.notes(now, dir, isOwn, countsAsRecorded)]
+}
+
+/** The lines appended to an agent's prompt: where its bar goes, as markers its own mod (a pane teammate's) can read. */
+function spawnBlock(dir: string, slug: string, title: string): string {
+  const example = JSON.stringify({ title, items: [{ label: 'Steps', done: 0, total: 0 }] }).replace('"total":0', '"total":<planned steps>')
+  return `
+
+${FOLDER_MARK}${dir}
+${FILE_MARK}${slug}.json
+The user's progress band shows your work from that file. If your task has more than one step, write ${dir}/${slug}.json before step 1 as ${example}, update "done" after each step, and delete the file when you finish.`
+}
+
+// A pane teammate writes its own activity to <lead folder>/.activity/<its file>.json, where the lead's band
+// reads it: the lead's tool.call never sees another process's calls. At most once per ACTIVITY_WRITE_MS, with
+// one trailing write so the last state (a call that ended) always lands.
+const ACTIVITY_DIR = '.activity'
+const ACTIVITY_WRITE_MS = 3000
+let lastActivityWrite = -Infinity
+let activityWrite: { cancel: () => void } | undefined
+
+function writeActivity($: EngineInterface, now: number) {
+  activityWrite = undefined
+  const a = activityOf(LEAD_ID)
+  if (team === null || a === undefined) return
+  lastActivityWrite = now
+  void $.fs.write(`${team.dir}/${ACTIVITY_DIR}/${team.slug}.json`, JSON.stringify(a)).catch(() => {})
+}
+
+function scheduleActivity($: EngineInterface, now: number) {
+  if (!isTeammate || team === null || activityWrite !== undefined) return
+  const wait = lastActivityWrite + ACTIVITY_WRITE_MS - now
+  if (wait <= 0) return writeActivity($, now)
+  activityWrite = $.clock.after(wait, () => writeActivity($, now + wait))
+}
+
+/** Pane teammates' activity files, by file name without `.json`, for the agent rows with those names. */
+async function readTeamActivity($: EngineInterface, names: Set<string>): Promise<Map<string, Activity>> {
+  const out = new Map<string, Activity>()
+  if (names.size === 0) return out
+  const dir = `${sessionDir}/${ACTIVITY_DIR}`
+  for (const f of await $.fs.list(dir).catch(() => [])) {
+    const slug = f.name.replace(/\.json$/, '')
+    if (f.kind !== 'file' || !names.has(slug)) continue
+    const a = parseActivity(await $.fs.read(`${dir}/${f.name}`).catch(() => ''))
+    if (a !== undefined) out.set(slug, a)
+  }
+  return out
+}
+
+/** Learns a teammate's folder from the marker lines of a prompt, if it has them. */
+async function learnFolder($: EngineInterface, text: string) {
+  const dir = text.split('\n').find(l => l.startsWith(FOLDER_MARK))?.slice(FOLDER_MARK.length).trim()
+  // Only a session folder under this machine's progress folder: a marker is text, and the teammate writes there.
+  const base = await progressDir($)
+  if (dir === undefined || !dir.startsWith(`${base}/`) || !/^[\w-]+\/?$/.test(dir.slice(base.length + 1))) return
+  const file = text.split('\n').find(l => l.startsWith(FILE_MARK))?.slice(FILE_MARK.length).trim() ?? ''
+  team = { dir: dir.replace(/[\\/]+$/, ''), slug: slugOf(file.replace(/\.json$/, '') || 'teammate') }
+  await update($, teammateFolder, () => team)
+}
 
 export const register: Register = on => {
-  on('prompt.compose', async ($, e, next) => {
-    const { sections } = await next(e)
-    // Read here too: the prompt can be composed before session.start has run.
-    const teammate = (await $.env.get('CLAUDECODE')) !== undefined
-    if (!teammate && sessionDir === '') {
-      sessionDir = await sessionProgressDir($)
-      promptDir = sessionDir
-    }
-    const text = teammate ? teammateNote : instructions(promptDir)
-    return { sections: [...sections, { id: 'progress-band:instructions', text, scope: 'session' }] }
-  })
+  // No prompt.compose section: cc-plugin-sec-default skips a user plugin's, so it never reached the model
+  // (MISTAKES.md). The teaching rides beside the first prompt instead (prompt.submit).
 
   on('session.start', async ($, e, next) => {
     sessionDir = await sessionProgressDir($)
-    promptDir = sessionDir
     isTeammate = (await $.env.get('CLAUDECODE')) !== undefined
-    if (isTeammate) return next(e)
+    nudger.reteach()
+    if (isTeammate) {
+      // A reload keeps the lead folder this teammate already learned.
+      team = await read($, teammateFolder)
+      return next(e)
+    }
     await $.command.register({
       name: 'progress',
       description: 'Show or hide the progress band above the prompt',
@@ -360,22 +568,117 @@ export const register: Register = on => {
   })
 
   on('turn.start', async ($, e, next) => {
-    if (!isTeammate) {
+    nudger.newTurn()
+    if (isTeammate) await learnFolder($, e.text).catch(() => {})
+    else {
       // A continuation (no typed prompt) keeps the task and start of the turn it continues.
       const task = summarize(e.text)
       if (leadTurn === undefined || task !== '') {
         leadTurn = { since: await $.clock.now(), task: task || (leadTurn?.task ?? '') }
+        // The lead's row counts the calls of the turn it shows.
+        activity.delete(LEAD_ID)
       }
     }
     return next(e)
   })
 
+  // Each agent is told where its bar goes; the file name is handed out here, so the lead's nudges leave it alone.
+  // A workflow agent's prompt cannot be changed (the engine ignores the rewrite and logs a failure line): skipped.
+  on('agent.spawn', async ($, e, next) => {
+    const dir = nudgeDir()
+    if (dir === '' || e.workflow !== undefined) return next(e)
+    const slug = e.name !== undefined ? slugOf(e.name) : slugOf(`${e.description} ${e.tool_use_id.slice(-4)}`)
+    handedOut.add(`${slug}.json`)
+    return next({ ...e, prompt: e.prompt + spawnBlock(dir, slug, e.name ?? e.description) })
+  })
+
+  // Beside a person's prompt (PROMPT_NOTE_ORIGINS; code-modernization does the same): the teaching on the
+  // session's first, before any work (measured: on the 3rd tool call it came too late, MISTAKES.md), then a
+  // line of state, the folder and the rows now, whenever it changed.
+  on('prompt.submit', async ($, e, next) => {
+    const added: string[] = []
+    if (isTeammate) {
+      // Taught in the very prompt that names its folder, before its first call.
+      await learnFolder($, e.text).catch(() => {})
+      if (team !== null && nudger.takeTeach()) added.push(teaching())
+    } else if (PROMPT_NOTE_ORIGINS.has(e.origin.kind) && sessionDir !== '') {
+      if (nudger.takeTeach()) added.push(teaching())
+      const line = promptNote(sessionDir, (await read($, snapshot))?.items ?? [])
+      if (line !== lastPromptNote) {
+        lastPromptNote = line
+        added.push(line)
+      }
+    }
+    return added.length > 0 ? next({ ...e, context: [...(e.context ?? []), ...added] }) : next(e)
+  })
+
+  // A compaction drops what the model was told: the teaching and the prompt note are given again.
+  on('session.compact', async ($, e, next) => {
+    const result = await next(e)
+    if (e.agentId === undefined && e.trigger !== 'precompute' && result.skip === undefined) {
+      nudger.reteach()
+      lastPromptNote = ''
+    }
+    return result
+  })
+
+  // So do /clear and /resume: the conversation the model reads is a different one.
+  on('command.run', { command: ['clear', 'resume'] }, async ($, e, next) => {
+    const result = await next(e)
+    nudger.reteach()
+    lastPromptNote = ''
+    return result
+  })
+
   on('turn.complete', async ($, e, next) => {
+    // A call cut off with its turn never reports its end: the loop is no longer in flight.
+    const a = activity.get(e.agentId ?? LEAD_ID)
+    if (a?.inFlight) {
+      a.running.clear()
+      const now = await $.clock.now().catch(() => a.at)
+      activity.set(e.agentId ?? LEAD_ID, { ...a, inFlight: false, at: now })
+      if (e.agentId === undefined) scheduleActivity($, now)
+    }
     if (e.agentId === undefined && leadTurn !== undefined) {
       leadTurn = undefined
       void refresh($)
     }
     return next(e)
+  })
+
+  // Every loop's calls, the lead's and each subagent's, as they start and end. Bookkeeping here must never
+  // break the call: it cannot throw, and the result is always next's.
+  on('tool.call', async ($, e, next) => {
+    const loop = e.agentId ?? LEAD_ID
+    const id = e.tool_use_id
+    const args = e as unknown as Record<string, unknown>
+    await $.clock
+      .now()
+      .then(now => {
+        noteCallStart(loop, id, e.tool, subjectOf(e.tool, args), now)
+        noteWrites(loop, args)
+        if (e.agentId === undefined) {
+          nudger.call()
+          scheduleActivity($, now)
+        }
+      })
+      .catch(() => {})
+    let result: Awaited<ReturnType<typeof next>>
+    try {
+      result = await next(e)
+    } finally {
+      await $.clock
+        .now()
+        .then(now => {
+          noteCallEnd(loop, id, now)
+          if (e.agentId === undefined) scheduleActivity($, now)
+        })
+        .catch(() => {})
+    }
+    // Only the main loop is nudged; a subagent was told at spawn.
+    if (e.agentId !== undefined || result.deny !== undefined) return result
+    const notes = await mainLoopNotes($).catch(() => [] as string[])
+    return notes.length > 0 ? ({ ...result, context: [...(result.context ?? []), notes.join('\n')] } as typeof result) : result
   })
 
   on('command.run', { command: 'progress' }, async $ => {
@@ -455,7 +758,6 @@ export const register: Register = on => {
     if (snap.agents.length > 0) {
       rows.push(<Text key="agents-h" bold>Agents</Text>)
       for (const a of snap.agents) {
-        const mins = Math.max(0, Math.round((snap.now - a.since) / 60000))
         const dot = a.status === 'running' ? '●' : a.status === 'failed' ? '✗' : a.status === 'completed' ? '✓' : '○'
         const color = a.status === 'running' ? 'success' : a.status === 'failed' ? 'error' : 'subtle'
         rows.push(
@@ -475,7 +777,7 @@ export const register: Register = on => {
                 <Text color={color}>{dot}</Text> {a.name}
               </Text>
             )}{' '}
-            <Text dimColor>{a.status} · {mins}m{a.description !== '' ? ` · ${a.description}` : ''}</Text>
+            <Text dimColor>{rowStatus(a, snap)}</Text>
           </Text>,
         )
       }

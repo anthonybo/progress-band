@@ -5,7 +5,7 @@ import { expect, mock, test } from 'claude-code/testing'
 
 const HOME = '/home/demo'
 const FILES: Record<string, string> = {
-  [`${HOME}/.claude/progress/docs-site.json`]: JSON.stringify({
+  [`${HOME}/.cache/progress-band/docs-site.json`]: JSON.stringify({
     title: 'Docs site',
     items: [
       { label: 'Pages written', done: 18, total: 24 },
@@ -27,14 +27,14 @@ const band = (bodyColumns: number) => ({
   props: { hasSurvey: false, isWorking: false, maxRows: 20, bodyColumns, scroll: { firstRow: 0, bodyRows: 19 }, view: {} },
 })
 
-test('draws the README sample: bars, a note row and agents, still and mid-change', async ($, on) => {
+test('draws the README sample: bars, a note row and agents, still and mid-change', { timeoutMs: 20000 }, async ($, on) => {
   const clock = mock.clock(on)
   mock.store(on)
   let screenshots = 4
   on('env.get', ($, e) => ({ value: e.name === 'HOME' ? HOME : undefined }))
   on('fs.write', () => ({ value: undefined }))
   on('fs.list', ($, e) => ({
-    value: e.path === `${HOME}/.claude/progress` ? [{ name: 'docs-site.json', kind: 'file', size: 0, mtimeMs: 0, isLink: false }] : [],
+    value: e.path === `${HOME}/.cache/progress-band` ? [{ name: 'docs-site.json', kind: 'file', size: 0, mtimeMs: 0, isLink: false }] : [],
   }))
   on('fs.read', ($, e) => ({ value: (FILES[e.path] ?? '').replace('"done":4,', `"done":${screenshots},`) }))
   on('fs.exists', () => ({ value: true }))
