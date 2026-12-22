@@ -74,7 +74,7 @@ write to the progress folder.
 
 </details>
 
-Built and tested on Claude Code 2.1.296; it needs a version whose plugins can draw above the prompt.
+Built on Claude Code 2.1.296 and last tested on 2.1.355; it needs a version whose plugins can draw above the prompt.
 
 ## In cmux
 
@@ -105,7 +105,9 @@ progress-band was built in [cmux](https://github.com/manaflow-ai/cmux), and it i
 - **The lead has a row too.** While the main session works on a prompt, the band shows
   `● lead running · 4m · <the prompt's first line> · 12 calls · Edit: parser.ts · 3s ago`. It appears once a
   turn has run 30 seconds (at once if the band already has other rows), so quick answers never bring the
-  band up, and it leaves when the turn ends. Its call count starts again with each prompt.
+  band up, and it leaves when the turn ends. Its call count starts again with each prompt. While an idle
+  session compacts, the row shows without a prompt, and leaves when the compaction ends.
+- **A finished agent's run time stops** at the moment it finished, for as long as its row stays.
 - **Activity on every row.** After the status and run time each row shows its call count, then the last
   tool and its subject (a Bash call's description, a file's name, a search pattern, an agent's task, a
   web host, an MCP tool's name), then how long it has run (`(8s)`) or how long ago it ended (`8s ago`).
@@ -141,7 +143,7 @@ absent):
 | Row | Draws |
 | --- | --- |
 | `done` + `total` | A bar; whoever does the work updates `done`. |
-| `total` + `countLines` | A bar whose count is the non-empty lines of that file, or of a list of files summed (absolute paths; a missing file counts 0). The count is measured, never typed. |
+| `total` + `countLines` | A bar whose count is the non-empty lines of that file, or of a list of files summed (absolute paths; a missing file counts 0, one over 64 MiB is refused). The count is measured, never typed, and a file is read again only when it changed. |
 | `note` alone | A status line with no bar, for work with no honest percentage. |
 
 Bars run red, orange, gold, then green as they fill. The band re-reads the folder every 5 seconds and
@@ -154,18 +156,20 @@ A user-installed plugin cannot change Claude's system prompt: Claude Code's buil
 it never reached the model; see [`MISTAKES.md`](MISTAKES.md)). So the plugin speaks through the channels
 that do reach the model:
 
-- **Taught once, beside the first prompt.** The session's first prompt you type (or give `claude -p`)
-  carries a note: the session's folder, the file format, and the rules. Set `total` to the planned number of
+- **Taught once, beside the first prompt.** The session's first prompt you type, send over Remote Control
+  from your phone or browser, or give `claude -p` carries a note: the session's folder, the file format, and the rules. Set `total` to the planned number of
   steps before step 1, update after each step, one file per job, delete it when finished, and skip it only
   for a single quick step (four pages, or a test run plus a fix, are multi-step). It arrives before any work
-  starts, and again on the next prompt after a compaction, `/clear` or `/resume`. A pane teammate is taught
+  starts, and again on the next prompt after a compaction, `/clear` or `/resume`. After a compaction in the
+  middle of a turn, the lead's next tool call carries it too, since the next prompt can be a long way off. A pane teammate is taught
   in the prompt that names its folder (or, if that prompt does not pass the plugin, on its first tool call).
 - **Reminded with facts, not orders.** When an open bar's file has not changed for 10 of the session's tool
   calls and 2 minutes, one line says so: `progress-band: "Docs: Pages 2/7" (<file>) unchanged for 11 tool
   calls (4m).` That is once per stale stretch (a change to the file starts a new one), and at most 2 a turn.
-  A turn 12 calls in with no progress file gets one line saying so. A bar with a total of 1 beside
+  A turn 12 calls in with no progress file gets one line saying so (a finished file left from an earlier job
+  does not count). A bar with a total of 1 beside
   multi-step work is pointed out once. Only the lead's own files count: an agent's file is the agent's to keep.
-- **A status line beside your prompts.** Each prompt you type (or give `claude -p`) carries one line of state
+- **A status line beside your prompts.** Each prompt you type, send over Remote Control, or give `claude -p` carries one line of state
   (the folder and the rows now), repeated only when it changed. Notifications and other sessions' messages
   get none.
 - **Agents are told at spawn.** Each agent's or teammate's prompt gets the lines described under

@@ -18,10 +18,12 @@ export const ONE_STEP_AT_CALL = 6
 /** One progress file as a poll read it: `sig` changes when its text or a counted line count does. */
 export type FileRead = { sig: string; items: ProgressItem[] }
 
-type Watched = { sig: string; call: number; at: number; nagged: boolean; items: ProgressItem[] }
+type Watched = { sig: string; call: number; turn: number; at: number; nagged: boolean; items: ProgressItem[] }
 
 const rowText = (it: ProgressItem) => `${it.group}: ${it.label} ${it.done ?? 0}/${it.total ?? 0}`
 const isOpen = (it: ProgressItem) => it.total !== undefined && it.total > 0 && it.done !== undefined && it.done < it.total
+
+const isFinished = (it: ProgressItem) => it.total !== undefined && it.done !== undefined && it.done >= it.total
 
 /** The teaching, given once a session (and again after a compaction, /clear or /resume). `file` is set for a teammate. */
 export function teachText(dir: string, file?: string): string {
@@ -51,6 +53,7 @@ export function promptNote(dir: string, items: ProgressItem[]): string {
 export class Nudger {
   calls = 0
   turnCalls = 0
+  private turn = 0
   private turnStale = 0
   private saidEmpty = false
   private taught = false
@@ -58,6 +61,7 @@ export class Nudger {
   private files = new Map<string, Watched>()
 
   newTurn() {
+    this.turn += 1
     this.turnCalls = 0
     this.turnStale = 0
     this.saidEmpty = false
@@ -84,7 +88,7 @@ export class Nudger {
   observe(files: Map<string, FileRead>, now: number) {
     for (const [name, f] of files) {
       const prev = this.files.get(name)
-      if (prev === undefined || prev.sig !== f.sig) this.files.set(name, { sig: f.sig, call: this.calls, at: now, nagged: false, items: f.items })
+      if (prev === undefined || prev.sig !== f.sig) this.files.set(name, { sig: f.sig, call: this.calls, turn: this.turn, at: now, nagged: false, items: f.items })
     }
     for (const name of [...this.files.keys()]) if (!files.has(name)) this.files.delete(name)
   }
@@ -109,7 +113,12 @@ export class Nudger {
     const mine = [...this.files].filter(([name]) => own(name))
     if (this.turnCalls >= EMPTY_AT_CALL && !this.saidEmpty) {
       this.saidEmpty = true
-      if (![...this.files.keys()].some(recorded)) out.push(`progress-band: ${this.turnCalls} tool calls this turn and no progress file of yours in ${dir}/.`)
+      // A file left behind finished, from an earlier job, says nothing about this turn's work.
+      const isCurrent = (f: Watched) => f.turn === this.turn || f.items.length === 0 || f.items.some(it => !isFinished(it))
+      if (![...this.files].some(([name, f]) => recorded(name) && isCurrent(f))) {
+        const kind = [...this.files.keys()].some(recorded) ? 'unfinished progress file' : 'progress file'
+        out.push(`progress-band: ${this.turnCalls} tool calls this turn and no ${kind} of yours in ${dir}/.`)
+      }
     }
     for (const [name, f] of mine) {
       if (this.isStale(f, now)) {

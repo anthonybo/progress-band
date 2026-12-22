@@ -19,12 +19,36 @@ type FileShape = { title?: unknown; items?: unknown }
 
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
 const str = (v: unknown) => (typeof v === 'string' ? v : undefined)
+// Text drawn in a row: a line break in it would add a line with no frame beside it.
+const oneLine = (v: unknown) => str(v)?.replace(/\s+/g, ' ').trim()
 
+// One read takes at most 4 MiB; a longer file is counted a range at a time, up to a size worth reading at all.
+const READ_MAX = 4 * 1024 * 1024
+const COUNT_MAX = 16 * READ_MAX
+// Each counted file's last count, so a poll reads it again only once it changed.
+const counted = new Map<string, { size: number; mtimeMs: number; lines: number }>()
+
+/** The non-empty lines of a file; a missing one has none. Rejects where it cannot be read, or is too long. */
 async function countLines($: EngineInterface, path: string): Promise<number> {
-  const text = await $.fs.read(path)
-  let n = 0
-  for (const line of text.split('\n')) if (line.trim() !== '') n += 1
-  return n
+  if (!(await $.fs.exists(path))) return 0
+  const stat = await $.fs.stat(path).catch(() => undefined)
+  const last = counted.get(path)
+  if (stat !== undefined && last?.size === stat.size && last.mtimeMs === stat.mtimeMs) return last.lines
+  const size = stat?.size ?? 0
+  if (size > COUNT_MAX) throw new Error('too long to count')
+  let lines = 0
+  let isCounted = false // the line being read has text, so a range that ends inside it does not count it twice
+  for (let offset = 0; offset === 0 || offset < size; offset += READ_MAX) {
+    const text = size > READ_MAX ? await $.fs.read(path, { offset, length: READ_MAX }) : await $.fs.read(path)
+    text.split('\n').forEach((part, i) => {
+      if (i > 0) isCounted = false
+      if (isCounted || part.trim() === '') return
+      isCounted = true
+      lines += 1
+    })
+  }
+  if (stat !== undefined) counted.set(path, { size: stat.size, mtimeMs: stat.mtimeMs, lines })
+  return lines
 }
 
 /**
@@ -41,11 +65,18 @@ async function progressDir($: EngineInterface): Promise<string> {
 
 // Each lead session reads and writes only its own subfolder, keyed by the id it started with, so two sessions
 // (two projects, or two leads in one) never show each other's bars; a later /clear keeps the same folder.
+// It is kept in $.state because `/clear` changes the id: a reload after one would otherwise move to a new folder,
+// away from the bars and from the agents still writing to the old one.
 let sessionDir = ''
+const sessionFolder = atom({ plugin: 'progress-band', key: 'sessionFolder' } as const, '')
 async function sessionProgressDir($: EngineInterface): Promise<string> {
   const base = await progressDir($)
+  const kept = await read($, sessionFolder)
+  if (kept.startsWith(`${base}/`)) return kept
   const id = await $.session.id().catch(() => '')
-  return id ? `${base}/${id}` : base
+  if (!id) return base
+  await update($, sessionFolder, () => `${base}/${id}`)
+  return `${base}/${id}`
 }
 
 // `byFile`, when given, gets each file's rows and a signature that changes with its text or a counted total.
@@ -54,24 +85,29 @@ async function readItems($: EngineInterface, dir: string, errors: string[], byFi
   // Only files: a pane teammate's activity is in the .activity/ folder beside them.
   const files = entries.filter(f => f.kind === 'file' && f.name.endsWith('.json')).map(f => f.name).sort()
   const items: ProgressItem[] = []
+  const repeats = new Map<string, number>()
   for (const name of files) {
     let parsed: FileShape
     let text = ''
     try {
       text = await $.fs.read(`${dir}/${name}`)
-      parsed = JSON.parse(text) as FileShape
+      // `null` is JSON too: read as a file with no rows, it cannot stop the poll for every other file.
+      parsed = (JSON.parse(text) ?? {}) as FileShape
     } catch {
       errors.push(`${name}: not valid JSON`)
       byFile?.set(name, { sig: text, items: [] })
       continue
     }
     const first = items.length
-    const group = str(parsed.title) ?? name.replace(/\.json$/, '')
-    const list = Array.isArray(parsed.items) ? (parsed.items as FileItem[]) : []
+    const group = oneLine(parsed.title) || name.replace(/\.json$/, '')
+    const list = Array.isArray(parsed.items) ? (parsed.items as (FileItem | null)[]) : []
     for (const it of list) {
-      const label = str(it.label)
-      if (label === undefined) continue
-      const item: ProgressItem = { group, label, total: num(it.total), note: str(it.note) }
+      const label = oneLine(it?.label)
+      if (it === null || label === undefined) continue
+      const pair = `${group}/${label}`
+      const nth = (repeats.get(pair) ?? 0) + 1
+      repeats.set(pair, nth)
+      const item: ProgressItem = { id: nth === 1 ? pair : `${pair}#${nth}`, group, label, total: num(it.total), note: oneLine(it.note) }
       // One file or a list of files, their non-empty lines summed; a missing file counts 0.
       const paths = Array.isArray(it.countLines)
         ? it.countLines.filter((p): p is string => typeof p === 'string')
@@ -79,7 +115,6 @@ async function readItems($: EngineInterface, dir: string, errors: string[], byFi
       if (paths.length > 0) {
         let sum = 0
         for (const path of paths) {
-          if (!(await $.fs.exists(path))) continue
           sum += await countLines($, path).catch(() => {
             errors.push(`${label}: cannot read ${path}`)
             return 0
@@ -100,8 +135,11 @@ async function readItems($: EngineInterface, dir: string, errors: string[], byFi
 // When the band first saw each agent. Loaded from and saved to $.state, so a reload of the mod keeps it
 // (agents end with the session, so this need not outlive it).
 const firstSeen = new Map<string, number>()
+// When each agent was first seen completed or failed: its run time stops there. Saved with `firstSeen`.
+const endedAt = new Map<string, number>()
+const ENDED_STATUS = new Set(['completed', 'failed'])
 const clocks = atom({ plugin: 'progress-band', key: 'agentClocks' } as const, { firstSeen: {} })
-let clocksLoaded = false
+let clocksLoad: Promise<void> | undefined
 // Finished rows' clocks are in $.store instead: $.state lasts only as long as the session process, so a
 // reopened session saw every finished row as newly finished and showed it again for two minutes.
 // The store is shared by every session, so each keeps its own key (`doneSince:<session id>`): with one key,
@@ -124,17 +162,24 @@ const movedRows = new Set<string>()
 const lastStatus = new Map<string, string>()
 const movedAgents = new Set<string>()
 let hasPolled = false
-const rowKey = (it: ProgressItem) => `${it.group}/${it.label}`
+const rowKey = (it: ProgressItem) => it.id
 // A finished row stays this long so its completion is seen, then leaves; it returns if its count changes.
 // Kept in $.store, so neither a reload nor a reopened session restarts the two minutes.
 const DONE_LINGER_MS = 120000
 const doneSince = new Map<string, { at: number; value: string }>()
 
-async function loadClocks($: EngineInterface) {
-  if (clocksLoaded) return
-  clocksLoaded = true
+// One load, awaited by every poll: a second poll that ran ahead of it would save empty clocks over the stored ones.
+// One that failed is tried again at the next poll.
+const loadClocks = ($: EngineInterface) =>
+  (clocksLoad ??= readClocks($).catch(error => {
+    clocksLoad = undefined
+    throw error
+  }))
+
+async function readClocks($: EngineInterface) {
   const saved = await read($, clocks)
   for (const [k, v] of Object.entries(saved.firstSeen)) firstSeen.set(k, v)
+  for (const [k, v] of Object.entries(saved.endedAt ?? {})) endedAt.set(k, v)
   const base = await progressDir($)
   const id = sessionDir.startsWith(`${base}/`) ? sessionDir.slice(base.length + 1) : ''
   doneKey = DONE_PREFIX + id
@@ -154,11 +199,12 @@ async function loadClocks($: EngineInterface) {
   savedDone = JSON.stringify(Object.fromEntries(doneSince))
 }
 
-async function saveClocks($: EngineInterface, rowKeys: Set<string>) {
-  const next: Clocks = { firstSeen: Object.fromEntries(firstSeen) }
+async function saveClocks($: EngineInterface, rowKeys: Set<string>, isWhole: boolean) {
+  const next: Clocks = { firstSeen: Object.fromEntries(firstSeen), endedAt: Object.fromEntries(endedAt) }
   await update($, clocks, prev => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
-  // A row no longer in any file is forgotten, so the store holds only what is on screen or waiting.
-  for (const k of [...doneSince.keys()]) if (!rowKeys.has(k)) doneSince.delete(k)
+  // A row no longer in any file is forgotten, so the store holds only what is on screen or waiting. Not on a poll
+  // that could not read a file (one caught half-written): its finished rows would come back for two minutes.
+  if (isWhole) for (const k of [...doneSince.keys()]) if (!rowKeys.has(k)) doneSince.delete(k)
   const done = JSON.stringify(Object.fromEntries(doneSince))
   if (done !== savedDone) {
     savedDone = done
@@ -248,12 +294,14 @@ function startRainbow($: EngineInterface, now: number) {
   stopRainbow = () => timer.cancel()
 }
 
-// The lead (the main agent) is in no agent list, so the band follows its turns itself: `turn.start` fires for
-// the main loop alone, and `turn.complete` without an agentId is the main loop's. Its row shows once a turn
+// The lead (the main agent) is in no agent list, so the band follows its turns itself: `turn.start` and
+// `turn.complete` without an agentId are the main loop's (both fire for subagents too). Its row shows once a turn
 // has run LEAD_SHOW_MS, or at once when the band has other rows, so a quick answer never brings the band up.
 const LEAD_ID = 'lead'
 const LEAD_SHOW_MS = 30000
-let leadTurn: { since: number; task: string } | undefined
+// `byFlag`: known only from the band's own "working" flag, not a `turn.start`. The flag is also up while an idle
+// session compacts, and no `turn.complete` follows that, so such a turn ends when the flag drops.
+let leadTurn: { since: number; task: string; byFlag?: boolean } | undefined
 
 // Each loop's last tool call, keyed by its agentId (LEAD_ID for the main loop), with the ids of its calls still
 // running. Filled by `tool.call`, which sees every loop in this process, so it needs nothing from the model.
@@ -314,8 +362,12 @@ function syncTicker($: EngineInterface, live: boolean) {
   stopTicker = () => timer.cancel()
 }
 
-/** What the lead is working on: the prompt's first line, without pasted-image tags. */
-function summarize(text: string): string {
+/**
+ * What the lead is working on: the prompt's first line, without pasted-image tags. A turn that a background
+ * task's end began has that notice's markup for its text: its summary says what it is.
+ */
+function summarize(prompt: string): string {
+  const text = prompt.startsWith('<task-notification>') ? (/<summary>([^<]*)/.exec(prompt)?.[1] ?? '') : prompt
   const line = text.replace(/\[Image #\d+\]/g, '').trim().split('\n')[0]!.replace(/\s+/g, ' ').trim()
   return line.length > 72 ? line.slice(0, 71) + '…' : line
 }
@@ -325,7 +377,7 @@ const TASK_WITH_ACTIVITY = 28
 
 /** An agent row's text after its name: `running · 3m · task · 41 calls · Bash: npm test · 8s ago`. */
 function rowStatus(a: AgentRow, snap: Snapshot): string {
-  const mins = Math.max(0, Math.round((snap.now - a.since) / 60000))
+  const mins = Math.max(0, Math.round(((a.until ?? snap.now) - a.since) / 60000))
   const task =
     a.activity !== undefined && a.description.length > TASK_WITH_ACTIVITY
       ? a.description.slice(0, TASK_WITH_ACTIVITY - 1) + '…'
@@ -349,13 +401,18 @@ async function refresh($: EngineInterface) {
     .filter(a => !HIDDEN_STATUS.has(a.status))
     .map(a => {
       if (!firstSeen.has(a.id)) firstSeen.set(a.id, now)
+      // A message can resume a finished agent, under the same id: its run time then counts on.
+      if (!ENDED_STATUS.has(a.status)) endedAt.delete(a.id)
+      else if (!endedAt.has(a.id)) endedAt.set(a.id, now)
       const row: AgentRow = {
         id: a.id,
-        name: a.name ?? a.type,
-        description: a.description,
+        name: oneLine(a.name) || a.type,
+        description: oneLine(a.description) ?? '',
         status: a.status,
         since: firstSeen.get(a.id) ?? now,
       }
+      const until = endedAt.get(a.id)
+      if (until !== undefined) row.until = until
       const act = activityOf(a.id)
       if (act !== undefined) row.activity = act
       return row
@@ -379,9 +436,10 @@ async function refresh($: EngineInterface) {
   // An agent gone from the list is forgotten, so one restarted under the same name counts from its new start.
   const present = new Set(agents.map(a => a.id))
   for (const id of [...firstSeen.keys()]) if (!present.has(id)) firstSeen.delete(id)
+  for (const id of [...endedAt.keys()]) if (!present.has(id)) endedAt.delete(id)
   // Its activity too; the lead's lasts while its turn does, whether or not its row is shown yet.
   for (const id of [...activity.keys()]) if (!present.has(id) && !(id === LEAD_ID && leadTurn !== undefined)) activity.delete(id)
-  await saveClocks($, new Set(allItems.map(rowKey)))
+  await saveClocks($, new Set(allItems.map(rowKey)), errors.length === 0)
   const key = JSON.stringify({ items, agents: agents.map(a => [a.id, a.status, a.description]), errors })
   if (key !== lastKey) {
     if (lastKey !== '') startRainbow($, now)
@@ -423,9 +481,13 @@ const writers = new Map<string, string>()
 const handedOut = new Set<string>()
 // The last note beside a typed prompt: an unchanged one is not repeated (it is still in the conversation).
 let lastPromptNote = ''
-// A person's prompt: typed at the terminal, or an SDK host's own (`claude -p`, measured to reach the model too).
+// A person's prompt: typed at the terminal, sent from their phone or browser over Remote Control (`bridge`), or an
+// SDK host's own (`claude -p`, measured to reach the model too).
 // Not notifications, peers or scheduled prompts.
-const PROMPT_NOTE_ORIGINS = new Set(['composer', 'sdk'])
+const PROMPT_NOTE_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
+// A compaction in the middle of a turn dropped the teaching, and the next prompt may be hundreds of calls away:
+// the next call carries it too. The prompt still does (a note on a tool result is followed less, MISTAKES.md).
+let teachOnCall = false
 
 // A teammate's lead folder and its file there, from the marker lines its first prompt carries (agent.spawn).
 const teammateFolder = atom({ plugin: 'progress-band', key: 'teammateFolder' } as const, null)
@@ -446,15 +508,23 @@ function isOwn(name: string): boolean {
 /** Whether a file counts as "a progress file" for the lead's no-file line: any, for the lead; its own, for a teammate. */
 const countsAsRecorded = (name: string) => !isTeammate || isOwn(name)
 
-/** Notes which progress files a call writes, so each file is credited to the loop that keeps it. */
-function noteWrites(loop: string, args: Readonly<Record<string, unknown>>) {
+const WRITE_TOOLS = new Set(['Write', 'Edit'])
+// A shell command that may write a file: a redirect (not one that only drops output), or a program that can.
+const DROPPED_OUTPUT = /\d?>&\d|[\d&]?>\s*(?:\/dev\/null|\$null)/g
+const SHELL_WRITE = />|\b(?:tee|touch|mv|cp|sed\s+-i|jq|python3?|node|bun|perl|ruby|Set-Content|Out-File|Add-Content)\b/
+
+/** Notes which progress files a call writes (never one it only reads), so each file is credited to the loop that keeps it. */
+function noteWrites(loop: string, tool: string, args: Readonly<Record<string, unknown>>) {
   const dir = nudgeDir()
   if (dir === '') return
-  const path = typeof args.file_path === 'string' ? args.file_path : ''
+  const path = WRITE_TOOLS.has(tool) && typeof args.file_path === 'string' ? args.file_path : ''
   if (path.startsWith(`${dir}/`) && !path.slice(dir.length + 1).includes('/')) writers.set(path.slice(dir.length + 1), loop)
-  if (typeof args.command !== 'string' || !args.command.includes(dir)) return
-  const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  for (const m of args.command.matchAll(new RegExp(`${escaped}/([\\w.-]+\\.json)`, 'g'))) writers.set(m[1]!, loop)
+  // A shell command often names the folder once and the file apart from it (`P=<folder>; echo … > $P/job.json`,
+  // `cd <folder> && …`, `~/.cache/…`: 1 in 5 measured), so one that names the folder (by its last part, the
+  // session id) is credited with every .json name in it. Only names in the folder are ever looked up.
+  if (typeof args.command !== 'string' || !args.command.includes(dir.split(/[\\/]/).pop()!)) return
+  if (!SHELL_WRITE.test(args.command.replace(DROPPED_OUTPUT, ''))) return
+  for (const m of args.command.matchAll(/[\w.-]+\.json\b/g)) writers.set(m[0], loop)
 }
 
 /** Reads the nudge folder now, so a note is never about a file the model just changed. */
@@ -478,11 +548,24 @@ async function mainLoopNotes($: EngineInterface): Promise<string[]> {
   const now = await $.clock.now()
   // A teammate's first prompt may not pass through prompt.submit (not measured for pane teammates): if it was
   // not taught there, it is taught on its first call, still before most of its work.
-  const out = isTeammate && nudger.takeTeach() ? [teaching()] : []
+  const out = (isTeammate && nudger.takeTeach()) || teachOnCall ? [teaching()] : []
+  teachOnCall = false
   // The lead's poll keeps the folder current; a teammate has none, so it reads at most once a poll interval.
   // Either reads again before a note about the folder, which must not be about a file just written.
   if ((isTeammate && now - lastScan >= POLL_MS) || nudger.wantsFolder(now, isOwn)) await scanFolder($, now)
   return [...out, ...nudger.notes(now, dir, isOwn, countsAsRecorded)]
+}
+
+/**
+ * The file name for an agent called `slug`: with the suffix (`scout-2`) the engine lists it under while another
+ * of that name is there, so the two do not share a file and each activity file still matches its row.
+ */
+async function freeSlug($: EngineInterface, slug: string): Promise<string> {
+  const listed = await $.agent.list().catch(() => [])
+  const taken = new Set(listed.filter(a => !HIDDEN_STATUS.has(a.status) && a.name !== undefined).map(a => slugOf(a.name!)))
+  let free = slug
+  for (let n = 2; taken.has(free); n += 1) free = `${slug}-${n}`
+  return free
 }
 
 /** The lines appended to an agent's prompt: where its bar goes, as markers its own mod (a pane teammate's) can read. */
@@ -560,15 +643,21 @@ export const register: Register = on => {
       name: 'progress',
       description: 'Show or hide the progress band above the prompt',
     })
-    await refresh($)
+    // A rainbow's step outlives a reload, its timer does not: the frame starts still.
+    await update($, phase, () => -1)
+    // The timer first: a first poll that fails must not leave the band without any.
     $.clock.every(POLL_MS, () => {
-      void refresh($)
+      void refresh($).catch(() => {})
     })
+    await refresh($).catch(() => {})
     return next(e)
   })
 
   on('turn.start', async ($, e, next) => {
+    // A subagent's turn is no turn of this loop's: not its task, its counts, or (for a teammate) its folder.
+    if (e.agentId !== undefined) return next(e)
     nudger.newTurn()
+    teachOnCall = false
     if (isTeammate) await learnFolder($, e.text).catch(() => {})
     else {
       // A continuation (no typed prompt) keeps the task and start of the turn it continues.
@@ -577,7 +666,7 @@ export const register: Register = on => {
         leadTurn = { since: await $.clock.now(), task: task || (leadTurn?.task ?? '') }
         // The lead's row counts the calls of the turn it shows.
         activity.delete(LEAD_ID)
-      }
+      } else leadTurn = { since: leadTurn.since, task: leadTurn.task }
     }
     return next(e)
   })
@@ -586,8 +675,9 @@ export const register: Register = on => {
   // A workflow agent's prompt cannot be changed (the engine ignores the rewrite and logs a failure line): skipped.
   on('agent.spawn', async ($, e, next) => {
     const dir = nudgeDir()
-    if (dir === '' || e.workflow !== undefined) return next(e)
-    const slug = e.name !== undefined ? slugOf(e.name) : slugOf(`${e.description} ${e.tool_use_id.slice(-4)}`)
+    // Nor can that of an agent being resumed, which was told when it started.
+    if (dir === '' || e.workflow !== undefined || e.resume !== undefined) return next(e)
+    const slug = e.name !== undefined ? await freeSlug($, slugOf(e.name)) : `${slugOf(e.description).slice(0, 35)}-${slugOf(e.tool_use_id.slice(-4))}`
     handedOut.add(`${slug}.json`)
     return next({ ...e, prompt: e.prompt + spawnBlock(dir, slug, e.name ?? e.description) })
   })
@@ -618,6 +708,7 @@ export const register: Register = on => {
     if (e.agentId === undefined && e.trigger !== 'precompute' && result.skip === undefined) {
       nudger.reteach()
       lastPromptNote = ''
+      teachOnCall = !isTeammate && leadTurn !== undefined && leadTurn.byFlag !== true
     }
     return result
   })
@@ -641,7 +732,7 @@ export const register: Register = on => {
     }
     if (e.agentId === undefined && leadTurn !== undefined) {
       leadTurn = undefined
-      void refresh($)
+      void refresh($).catch(() => {})
     }
     return next(e)
   })
@@ -656,7 +747,7 @@ export const register: Register = on => {
       .now()
       .then(now => {
         noteCallStart(loop, id, e.tool, subjectOf(e.tool, args), now)
-        noteWrites(loop, args)
+        noteWrites(loop, e.tool, args)
         if (e.agentId === undefined) {
           nudger.call()
           scheduleActivity($, now)
@@ -690,10 +781,14 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     // A turn already under way when the plugin (re)loaded raised no turn.start: the engine's own "working"
-    // flag starts the lead's clock instead, with no prompt to name.
+    // flag starts the lead's clock instead, with no prompt to name, and ends it.
     if (!isTeammate && e.props.isWorking && leadTurn === undefined) {
-      leadTurn = { since: await $.clock.now(), task: '' }
-      void refresh($)
+      const since = await $.clock.now()
+      if (leadTurn === undefined) leadTurn = { since, task: '', byFlag: true }
+      void refresh($).catch(() => {})
+    } else if (!e.props.isWorking && leadTurn?.byFlag) {
+      leadTurn = undefined
+      void refresh($).catch(() => {})
     }
     const snap = await read($, snapshot)
     if (isTeammate || e.props.hasSurvey || (await read($, isHidden)) || snap === null) return next(e)
@@ -716,7 +811,7 @@ export const register: Register = on => {
     for (const it of snap.items) {
       if (it.group !== group) {
         group = it.group
-        if (showGroups) rows.push(<Text key={`g-${group}`} bold>{group}</Text>)
+        if (showGroups) rows.push(<Text key={`g-${it.id}`} bold wrap="truncate">{group}</Text>)
       }
       const label = it.label.length > labelW ? it.label.slice(0, labelW - 1) + '…' : it.label.padEnd(labelW)
       if (it.total !== undefined && it.total > 0 && it.done !== undefined) {
@@ -728,7 +823,7 @@ export const register: Register = on => {
         // apart from the one above (box rules cost extra rows; full blocks merge rows into one slab; ━ draws
         // as a thin stroke in some fonts). The empty part is the same block in dark grey, so the track shows.
         rows.push(
-          <Text key={`i-${group}-${it.label}`} wrap="truncate">
+          <Text key={`i-${it.id}`} wrap="truncate">
             {label}{' '}
             {it.moved && step >= 0 ? (
               // A bar that just moved: light and dark bands slide along it, like a barber pole turning.
@@ -748,7 +843,7 @@ export const register: Register = on => {
         )
       } else {
         rows.push(
-          <Text key={`i-${group}-${it.label}`} wrap="truncate">
+          <Text key={`i-${it.id}`} wrap="truncate">
             {label} <Text dimColor>{it.note ?? (it.done !== undefined ? String(it.done) : '')}</Text>
           </Text>,
         )

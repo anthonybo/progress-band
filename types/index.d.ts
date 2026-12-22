@@ -1,5 +1,7 @@
 /** One progress row: a bar when it has a total, a status line when it does not. */
 export type ProgressItem = {
+  /** `<group>/<label>`, with `#2`, `#3`… when that pair repeats: tells rows apart. */
+  id: string
   group: string
   label: string
   done?: number
@@ -25,6 +27,8 @@ export type AgentRow = {
   description: string
   status: string
   since: number
+  /** When it completed or failed: its run time stops there. */
+  until?: number
   activity?: Activity
   /** True while the frame's rainbow runs after this agent started, stopped or appeared. */
   moved?: boolean
@@ -42,6 +46,8 @@ export type Snapshot = {
 /** When each agent was first seen: kept in $.state, so a reload of the mod keeps it. */
 export type Clocks = {
   firstSeen: Record<string, number>
+  /** When each finished agent was first seen finished; absent in state saved before 1.3.1. */
+  endedAt?: Record<string, number>
 }
 
 /** A pane teammate's lead folder and its own file there, learned from its first prompt; in $.state for reloads. */
@@ -52,7 +58,7 @@ export type DoneSince = Record<string, { at: number; value: string }>
 
 declare module 'claude-code' {
   interface PluginState {
-    /** `phase`: the rainbow's step while it runs after a change, -1 while the frame is still. */
-    'progress-band': { snapshot: Snapshot | null; isHidden: boolean; phase: number; agentClocks: Clocks; teammateFolder: TeammateFolder | null }
+    /** `sessionFolder`: the folder this session started with, for a reload after `/clear` changed its id. `phase`: the rainbow's step while it runs after a change, -1 while the frame is still. */
+    'progress-band': { snapshot: Snapshot | null; isHidden: boolean; phase: number; agentClocks: Clocks; teammateFolder: TeammateFolder | null; sessionFolder: string }
   }
 }

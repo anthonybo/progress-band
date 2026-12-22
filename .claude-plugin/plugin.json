@@ -1,7 +1,7 @@
 {
   "name": "progress-band",
   "version": "1.3.0",
-  "description": "A live band above the prompt: a bar for each row of ~/.claude/progress/*.json and every agent's status. Teaches Claude to keep those files current.",
+  "description": "A live band above the prompt: a bar for each step of the work, and what the lead and every agent are doing. Teaches Claude to keep its progress files current.",
   "author": { "name": "anthonybo", "url": "https://github.com/anthonybo" },
   "homepage": "https://github.com/anthonybo/progress-band",
   "repository": "https://github.com/anthonybo/progress-band",
