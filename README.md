@@ -44,19 +44,35 @@ add the rule safely, it prints the rule for you to paste. To do it all yourself,
 
 ## Update
 
-1. In a terminal, on any system:
-
-   ```sh
-   claude plugin marketplace update progress-band
-   claude plugin update progress-band@progress-band
-   ```
-
+1. Run the [install command](#install) again. It updates the copy you have, or installs it if it is missing.
 2. In each open Claude Code session, run `/reload-plugins`.
 
-`claude plugin list` shows the version you have. Running the install command again also updates it.
+Or update through the marketplace, then run `/reload-plugins`:
+
+```sh
+claude plugin marketplace update progress-band
+claude plugin update progress-band@progress-band
+```
+
+If that says "not found", your copy is a git clone: [switch it once](#switching-from-a-git-clone), and these work from
+then on. `claude plugin list` shows the version you have.
 
 **To update automatically:** run `/plugin`, open **Marketplaces**, select **progress-band**, and choose
 **Enable auto-update**.
+
+### Switching from a git clone
+
+A copy you cloned yourself shows under plugins, but the update commands can't find it. To switch, install from the
+marketplace; you don't need to remove the clone first:
+
+```sh
+claude plugin marketplace add anthonybo/progress-band
+claude plugin install progress-band@progress-band
+```
+
+The [install command](#install) does the same, and adds the permission rule. Then run `/reload-plugins`. The
+marketplace copy takes over from a clone in `~/.claude/skills/`, which `claude plugin list` then shows as "Not
+loaded" and you can delete. If you start Claude with `--plugin-dir`, drop that flag: it overrides the installed copy.
 
 ## Use
 
@@ -78,7 +94,8 @@ Your own scripts can draw bars too. See [Progress files](docs/how-it-works.md#pr
 | No band | It shows only while there is work to show. Type `/progress` in case it is hidden, then `/reload-plugins`. |
 | Activity but no bars | Claude skips bars for quick, one-step work. Otherwise, ask it to "use the progress band". |
 | Claude asks before writing a bar | The permission rule is missing. Run the install command again. |
-| Still on the old version | Run both update commands, then `/reload-plugins`. If that does not do it, restart the session. |
+| Still on the old version | Run the install command again, then `/reload-plugins`. If that does not do it, restart the session. |
+| Update says "not found" | That copy is a git clone. See [Switching from a git clone](#switching-from-a-git-clone). |
 
 ## Uninstall
 
