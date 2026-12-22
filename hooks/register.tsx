@@ -6,7 +6,7 @@ import { activityText, parseActivity, slugOf, subjectOf } from './activity'
 import { Nudger, promptNote, teachText } from './nudges'
 import type { FileRead } from './nudges'
 
-// Any task can show here: drop a JSON file in ~/.cache/progress-band/<session id>/ (format in README.md beside this mod).
+// Any task can show here: drop a JSON file in ~/.cache/progress-band/<session id>/ (format in docs/how-it-works.md).
 const snapshot = atom({ plugin: 'progress-band', key: 'snapshot' } as const, null)
 const isHidden = atom({ plugin: 'progress-band', key: 'isHidden' } as const, false)
 
