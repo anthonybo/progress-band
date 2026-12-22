@@ -62,17 +62,30 @@ then on. `claude plugin list` shows the version you have.
 
 ### Switching from a git clone
 
-A copy you cloned yourself shows under plugins, but the update commands can't find it. To switch, install from the
-marketplace; you don't need to remove the clone first:
+A copy you cloned yourself shows under plugins, but the update commands can't find it. Replace it with the
+marketplace copy:
 
-```sh
-claude plugin marketplace add anthonybo/progress-band
-claude plugin install progress-band@progress-band
-```
+1. Install from the marketplace. The [install command](#install) does the same, and adds the permission rule.
 
-The [install command](#install) does the same, and adds the permission rule. Then run `/reload-plugins`. The
-marketplace copy takes over from a clone in `~/.claude/skills/`, which `claude plugin list` then shows as "Not
-loaded" and you can delete. If you start Claude with `--plugin-dir`, drop that flag: it overrides the installed copy.
+   ```sh
+   claude plugin marketplace add anthonybo/progress-band
+   claude plugin install progress-band@progress-band
+   ```
+
+2. Find the old copy. `claude plugin list` now shows it as `progress-band@skills-dir`, "Not loaded", with its folder,
+   usually `~/.claude/skills/progress-band`.
+
+3. Check it for changes of your own, then delete it:
+
+   ```sh
+   git -C ~/.claude/skills/progress-band status -sb   # lists changed files, and "ahead" if you have unpushed commits
+   rm -rf ~/.claude/skills/progress-band
+   ```
+
+4. Run `/reload-plugins` in each open session. `claude plugin list` now shows one copy, `progress-band@progress-band`.
+
+If you start Claude with `--plugin-dir` instead, there is nothing to delete: stop using that flag, which overrides the
+installed copy.
 
 ## Use
 
